@@ -5,3 +5,8 @@
 __pycache__/
 *.pyc
 tests/sample*.wav
+llama/
+models/
+.dl/
+transcripts/
+tests/lectures/

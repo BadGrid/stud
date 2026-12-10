@@ -2,5 +2,13 @@
   "language": "ru",
   "model": "large-v3-turbo",
   "beam_size": 5,
-  "terms": []
+  "terms": [],
+  "me": [
+    "Андрей",
+    "Андрюша",
+    "Андрюх",
+    "Андрюш",
+    "Андрюха"
+  ],
+  "llm_model": "models/Qwen3-8B-Q4_K_M.gguf"
 }
