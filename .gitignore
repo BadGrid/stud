@@ -1,0 +1,7 @@
+.venv/
+.python/
+.uvcache/
+.hf/
+__pycache__/
+*.pyc
+tests/sample*.wav

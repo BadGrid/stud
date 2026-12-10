@@ -1,0 +1,6 @@
+{
+  "language": "ru",
+  "model": "large-v3-turbo",
+  "beam_size": 5,
+  "terms": []
+}
