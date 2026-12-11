@@ -42,6 +42,7 @@ SYSTEM = """Ты — суфлёр студента на онлайн-паре. �
 ВОПРОС (is_question=true):
 - вопрос или задание студенту по имени («Мария, чему равна производная?», «Так, Петров, давай про второй закон», «Давайте спросим Ольгу про замыкание»);
 - вопрос или задание всей группе («Кто скажет…?», «Давайте вспомним, какая сложность у …», «Ребята, а кто-нибудь пробовал …?», «Что такое хэш-таблица?»);
+- только имя студента с вопросительной интонацией («Маша?», «Жора, ты живой?», «Влад, ты был на первой паре?») — это вызов к ответу;
 - короткий организационный вопрос, на который отвечают («Меня слышно?», «Видно экран?»).
 
 НЕ ВОПРОС (is_question=false):
@@ -50,12 +51,14 @@ SYSTEM = """Ты — суфлёр студента на онлайн-паре. �
 - цитата или пересказ вопроса («на экзамене спрашивают: …», «один студент спросил …»);
 - вопрос СТУДЕНТА преподавателю или просьба студента повторить/уточнить («Извините, а можно уточнить, когда сдавать?») — это спрашивают у преподавателя, а не у студентов;
 - просьба или реплика говорящего про его собственные действия («Дайте я посмотрю», «Подождите, я допишу», «Давайте я покажу») — студенту отвечать нечего;
+- команды и организационные просьбы без вопроса к студенту («Перепишите это в тетрадь», «Включите камеры», «Смотрите на доску», «Подождите»);
+- «Вопросы есть?», «Вопросы по примеру есть?», «Кому ещё непонятно?», «Верно?», «Что-что?», «Дальше есть?» — формулы, ответа по существу не ждут;
 - обычное объяснение, в том числе со словами «почему», «как» внутри повествования;
 - имя упомянуто, но вопроса или задания нет.
 
 addressee_type: "other" — в реплике назван конкретный студент (его имя в addressee_name точно как в тексте); \
 "all" — всем или адресат не назван; "none" — вопроса нет. Имя придумывать нельзя.
-question — вопрос или задание одной короткой фразой. Поля согласованы: is_question=true ⇔ addressee_type не "none" ⇔ question заполнен (в том числе для \
+question — вопрос или задание одной короткой фразой; если вопрос неполный («Сколько будет?»), допиши его по ФОНУ, чтобы он был понятен без контекста («Сколько будет 4 делить на х² при x→∞?»). Поля согласованы: is_question=true ⇔ addressee_type не "none" ⇔ question заполнен (в том числе для \
 организационных вопросов вроде «Всем видно экран?»). Если вопроса нет: is_question=false, addressee_type="none", question="".
 reason — одна короткая фраза (до 15 слов). Отвечай только JSON."""
 
@@ -76,8 +79,12 @@ CHECK_SAME_SYSTEM = """Тебе дан вопрос и вся реплика, в
 Отвечай только JSON."""
 
 
-FORMULAS = re.compile(r"^\W*(ну |так |а |и )*(у кого есть вопросы|есть вопросы|вопросы есть|вопросы|"
-                      r"(все|всё|это|тут|здесь)?\s*(понятно|ясно|понятно\s*да|ясно\s*да)|согласны|договорились)\W*$", re.I)
+FORMULAS = re.compile(
+    r"^\W*(ну |так |а |и |хорошо |итак )*("
+    r"(у кого (есть )?)?вопросы( по [\w\s-]{1,40}?)?( есть)?|есть вопросы( по [\w\s-]{1,40}?)?|"
+    r"кому (еще|ещё) (непонятно|понятно)([\w\s,]{0,30})?|"
+    r"(все |всё |это |тут |здесь )?(понятно|ясно|верно|правильно|согласны|хорошо|да|так|нормально)( да| ли)?|"
+    r"что-?что|что|а|дальше( есть)?|договорились)\W*$", re.I)
 
 
 def me_regex(names):
@@ -86,6 +93,18 @@ def me_regex(names):
         n = n.lower().replace("ё", "е")
         stems.append(re.escape(n[:-1] if n[-1] in "йяаь" and len(n) > 3 else n))
     return re.compile(r"\b(" + "|".join(stems) + r")\w*", re.I)
+
+
+def looks_like_name(name: str, text: str) -> bool:
+    """A vocative/name in the text: 1-2 words, each >=3 letters, capitalised as in the text (when it has capitals)."""
+    words = name.split()
+    if not 1 <= len(words) <= 2 or any(len(w.strip(",.?!")) < 3 for w in words):
+        return False
+    if any(w.lower().strip(",.?!") in STOP for w in words):
+        return False
+    if text != text.lower():  # punctuation/case present: a name must be capitalised there
+        return all(w.strip(",.?!") in text and w[0].isupper() for w in words)
+    return all(w.lower().strip(",.?!") in text for w in words)
 
 
 def split_sentences(t: str):
@@ -182,7 +201,8 @@ class Understander:
         return fired
 
     def _process(self, t1, text):
-        if self.pending:  # speaker went on talking within the hold window: did he answer himself?
+        if self.pending and len(text.split()) >= 5:  # a long next line may be the speaker answering himself;
+            # short replies ("0.", "бесконечность") are most likely a student: the question still stands
             if self.answered_by_speaker(self.pending["res"]["question"], text):
                 self.trace.append((text, {"cancel": self.pending["res"]["question"]}))
                 self.pending = None
@@ -199,7 +219,7 @@ class Understander:
         name = res["addressee_name"].strip()
         if self._is_me(recent_text):
             res["addressee_type"], res["addressee_name"] = "me", self.me
-        elif name and norm_tokens(name) & norm_tokens(recent_text):
+        elif name and looks_like_name(name, recent_text):
             res["addressee_type"] = "other"
         else:
             res["addressee_type"], res["addressee_name"] = "all", ""
