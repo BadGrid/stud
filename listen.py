@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -19,6 +20,9 @@ import soxr
 import llm
 from stream import SR, Streamer, load_model
 from understand import Understander
+from window import HintWindow
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GRAY, RESET = "\x1b[90m", "\x1b[0m"
@@ -115,6 +119,11 @@ def main():
     ap.add_argument("--beam", type=int, default=cfg["beam_size"])
     args = ap.parse_args()
 
+    app = QApplication(sys.argv)
+    win = HintWindow()
+    win.set_idle("Загрузка…")
+    win.show()
+    app.processEvents()
     p = pyaudio.PyAudio()
     dev = p.get_default_wasapi_loopback()
     rate, ch = int(dev["defaultSampleRate"]), int(dev["maxInputChannels"])
@@ -136,6 +145,7 @@ def main():
 
     def on_question(ev):
         con.show_question(ev)
+        win.question.emit(ev)
         logline(f"[{fmt(ev['t'])}] >>> ВОПРОС ({ev['addressee_type']} {ev['addressee_name']}): "
                 f"{ev['question']} | ОТВЕТ: {ev['answer']}")
 
@@ -171,8 +181,11 @@ def main():
                     stream_callback=lambda d, *_: (q.put(d) or (None, pyaudio.paContinue)))
     start, fed = time.time(), 0
     threading.Thread(target=worker, daemon=True).start()
-    try:
-        while True:
+    win.set_idle("Слушаю…")
+
+    def audio_loop():
+        nonlocal fed
+        while not stop.is_set():
             chunks = []
             try:
                 chunks.append(q.get(timeout=0.05))
@@ -193,12 +206,21 @@ def main():
             events = st.step()
             if events:
                 con.on_events(events, time.time() - start)
-    except KeyboardInterrupt:
+
+    audio = threading.Thread(target=audio_loop, daemon=True)
+    audio.start()
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    tick = QTimer()  # lets Python handle Ctrl+C while Qt runs
+    tick.start(200)
+    tick.timeout.connect(lambda: None)
+    try:
+        app.exec()
+    finally:
+        stop.set()
+        audio.join(timeout=3)
         con.close()
         con.flush_utterance()
         print("Стоп.")
-    finally:
-        stop.set()
         stream.stop_stream()
         stream.close()
         p.terminate()

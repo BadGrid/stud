@@ -10,3 +10,5 @@ models/
 .dl/
 transcripts/
 tests/lectures/
+tests/out/last_*.log
+window_state.json
