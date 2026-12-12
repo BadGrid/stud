@@ -424,6 +424,18 @@ class HintWindow(QWidget):
         self.stage.play(self.scene, front.united(back), lambda: self._finish(1))
         self._step_aside()
 
+    def gather_back(self):
+        """Shake on the settings side: everything goes back into the card."""
+        if self.side != 1 or self.flipping:
+            return
+        self.gather_pieces()
+        front, back = self._rest(0), self._rest(1)
+        parts = [(render(w), w.geometry()) for w in self.back.blocks]
+        self.scene = SpillScene(self._front_image(), front, back, parts, self.back.paint_panel, reverse=True)
+        self.flipping = True
+        self.stage.play(self.scene, front.united(back), lambda: self._finish(0))
+        self._step_aside()
+
     # ---------- easter egg: shake + flip ----------
     def scatter(self):
         if self.side != 1 or self.flipping or self.pieces:
@@ -572,7 +584,7 @@ class HintWindow(QWidget):
                 if self.side == 0:
                     self.spill()
                 else:
-                    self.flip_to(0)  # shake again to put the settings away
+                    self.gather_back()  # shake again to put the settings away
             return
         if self._mode == "corner":
             if (g - self._press).manhattanLength() < 5:

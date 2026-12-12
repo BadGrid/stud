@@ -215,98 +215,128 @@ class FlipScene:
 
 
 class _Part:
-    def __init__(self, pm, target: QPointF, size, start: QPointF, delay):
-        self.pm, self.size, self.tx, self.ty = pm, size, target.x(), target.y()
-        self.x, self.y = start.x(), start.y()
-        self.vx = random.uniform(-330, 330)
-        self.vy = random.uniform(-760, -320)
-        self.a = random.uniform(-12, 12)
-        self.w = random.uniform(-260, 260)
-        self.delay, self.hits = delay, 0
+    """One thing lying on the panel. Coordinates are relative to the panel's top left corner."""
+
+    def __init__(self, pm, rect: QRect, delay, leaving):
+        self.pm, self.w_px, self.h_px = pm, rect.width(), rect.height()
+        self.tx, self.ty = rect.x() + rect.width() / 2, rect.y() + rect.height() / 2
+        self.delay, self.leaving = delay, leaving
+        self.hits, self.gone = 0, False
+        if leaving:  # a small dip first, then it is pulled up and away
+            self.x, self.y, self.a = self.tx, self.ty, 0.0
+            self.vy, self.w = 170.0, random.uniform(-14, 14)
+        else:  # waits just above the panel and drops out from under its top edge
+            self.x = self.tx + random.uniform(-9, 9)
+            self.y = -self.h_px / 2 - 4
+            self.a = random.uniform(-3.5, 3.5)
+            self.vy, self.w = 90.0, random.uniform(-16, 16)
+
+    @property
+    def bottom(self):
+        return self.y + self.h_px / 2
 
     def step(self, dt):
+        """True while it still moves."""
+        if self.gone:
+            return False
         if self.delay > 0:
             self.delay -= dt
             return True
-        self.vy += 3000 * dt  # gravity
+        if self.leaving:
+            self.vy -= 5200 * dt
+            self.y += self.vy * dt
+            self.a += self.w * dt
+            self.gone = self.bottom < -6
+            return not self.gone
+        self.vy += 2700 * dt  # gravity
         self.y += self.vy * dt
-        if self.y > self.ty and self.vy > 0:  # lands on its own slot and bounces
+        if self.y >= self.ty and self.vy > 0:  # lands on its own slot, one or two short bounces
             self.y = self.ty
+            if not self.hits:
+                self.w = random.uniform(-22, 22)
             self.hits += 1
-            self.w = self.w * 0.35 + random.uniform(-40, 40) * (self.hits < 2)
-            self.vy = -self.vy * 0.34 if self.vy > 130 else 0.0
-        if self.hits:  # after the first touch the slot pulls it straight
-            self.vx += (110 * (self.tx - self.x) - 14 * self.vx) * dt
-            self.w += (150 * -self.a - 15 * self.w) * dt
-        self.x += self.vx * dt
+            self.vy = -self.vy * 0.24 if self.vy > 170 else 0.0
+        if self.hits:
+            self.x += (self.tx - self.x) * min(1.0, 14 * dt)
+            self.w += (260 * -self.a - 17 * self.w) * dt
         self.a += self.w * dt
-        done = (self.hits and self.vy == 0 and abs(self.x - self.tx) < 0.7 and abs(self.a) < 0.3
-                and abs(self.vx) < 8 and abs(self.y - self.ty) < 0.7)
+        done = self.hits and self.vy == 0 and abs(self.x - self.tx) < 0.6 and abs(self.a) < 0.2 and abs(self.w) < 4
         if done:
-            self.x, self.y, self.a = self.tx, self.ty, 0.0
+            self.x, self.y, self.a, self.gone = self.tx, self.ty, 0.0, False
         return not done
 
     def paint(self, p):
-        if self.delay > 0:
+        if self.gone or (self.delay > 0 and not self.leaving):
             return
         p.save()
         p.translate(self.x, self.y)
         p.rotate(self.a)
-        w, h = self.size.width(), self.size.height()
-        p.drawPixmap(QRectF(-w / 2, -h / 2, w, h), self.pm, QRectF(self.pm.rect()))
+        p.drawPixmap(QRectF(-self.w_px / 2, -self.h_px / 2, self.w_px, self.h_px), self.pm, QRectF(self.pm.rect()))
         p.restore()
 
 
 class SpillScene:
-    """Shake: the panel unrolls and the settings pour out of the card, tumbling into place."""
+    """Shake: the settings pour down out of the card and the panel stretches after them.
+    reverse=True is the way back: they are sucked up into the card and the panel rolls up."""
 
-    def __init__(self, front_pm, front: QRect, back: QRect, parts, paint_panel):
+    def __init__(self, front_pm, front: QRect, back: QRect, parts, paint_panel, reverse=False):
         """parts: [(pixmap, QRect relative to the page)], top to bottom."""
         self.front_pm, self.front, self.back = front_pm, QRectF(front), QRectF(back)
-        self.paint_panel = paint_panel
-        self.spec = parts
-        self.parts = None
-        self.height = Spring(front.height(), k=150, c=13)
-        self.height.target = back.height()
-        self.top = Spring(front.y(), k=150, c=15)
-        self.top.target = back.y()
+        self.paint_panel, self.reverse = paint_panel, reverse
+        n = len(parts)
+        # pouring: the bottom one leaves first (no one passes through another); going back: the top one first
+        self.parts = [_Part(pm, r, 0.03 * i if reverse else 0.1 + 0.052 * (n - 1 - i), reverse)
+                      for i, (pm, r) in enumerate(parts)]
+        start, end = (back, front) if reverse else (front, back)
+        self.height = Spring(start.height(), k=300, c=27)
+        self.top = Spring(start.y(), k=170, c=24)
+        self.top.target = end.y()
+        self.card = 0.0 if reverse else 1.0  # opacity of the hint card
         self.t = 0.0
         self.origin = QPointF()
 
-    def _build(self):
-        o = self.back.topLeft() - self.origin
-        src = self.front.center() - self.origin
-        self.parts = []
-        for i, (pm, r) in enumerate(self.spec):
-            start = QPointF(src.x() + random.uniform(-90, 90), src.y())
-            target = o + QPointF(r.x() + r.width() / 2, r.y() + r.height() / 2)
-            self.parts.append(_Part(pm, target, r.size(), start, 0.04 * (len(self.spec) - i)))
-
     def step(self, dt):
-        if self.parts is None:
-            self._build()
         self.t += dt
+        hits = sum(part.hits for part in self.parts)
+        moving = [part.step(dt) for part in self.parts]
+        out = [part.bottom for part in self.parts if not part.gone and (self.reverse or part.delay <= 0)]
+        full = self.back.height()
+        if any(moving):
+            self.height.target = min(full, max([self.front.height()] + [b + 20 for b in out]))
+        else:
+            self.height.target = self.front.height() if self.reverse else full
+        if sum(part.hits for part in self.parts) > hits and not self.reverse:
+            self.height.v += 26  # the floor gives a little under each landing
         self.height.step(dt)
         self.top.step(dt)
-        moving = [part.step(dt) for part in self.parts]
-        return (any(moving) or not self.height.resting()) and self.t < 3.5
+        if self.reverse:
+            if not any(moving):
+                self.card = clamp(self.card + dt / 0.16)
+        else:
+            self.card = 1 - clamp((self.t - 0.06) / 0.14)
+        finished = not any(moving) and self.height.resting() and (not self.reverse or self.card >= 1)
+        return not finished and self.t < 3.5
 
     def paint(self, p):
-        if self.parts is None:
-            self._build()
-        x = self.back.x() - self.origin.x()
+        wobble = 0.0 if self.reverse else 13 * math.sin(self.t * 46) * math.exp(-self.t * 8)  # the shake dies out
+        x = self.back.x() - self.origin.x() + wobble
         y = self.top.x - self.origin.y()
+        w, h = int(self.back.width()), max(40, int(self.height.x))
         p.save()
         p.translate(x, y)
-        self.paint_panel(p, int(self.back.width()), max(40, int(self.height.x)))
+        if self.card < 1:
+            self.paint_panel(p, w, h)
+            p.save()
+            p.setClipRect(QRectF(0, 3, w, h))  # things come out of the panel, not out of thin air
+            for part in self.parts:
+                part.paint(p)
+            p.restore()
         p.restore()
-        fade = 1 - clamp(self.t / 0.18)
-        if fade > 0:
-            p.setOpacity(fade)
-            p.drawPixmap(self.front.translated(-self.origin), self.front_pm, QRectF(self.front_pm.rect()))
+        if self.card > 0:
+            p.setOpacity(self.card)
+            p.drawPixmap(self.front.translated(-self.origin + QPointF(wobble, 0)), self.front_pm,
+                         QRectF(self.front_pm.rect()))
             p.setOpacity(1)
-        for part in reversed(self.parts):
-            part.paint(p)
 
 
 # ---------------------------------------------------------------- easter egg: loose parts over the whole screen

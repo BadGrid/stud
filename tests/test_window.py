@@ -192,11 +192,20 @@ def spilled():
 
 
 @step(100)
-def close_again():
-    win.flip_to(0)
+def shake_back():
+    film("film_back", [40, 110, 180, 250, 320, 400, 520, 750])
+    g = press(QPoint(200, 14))
+    for i in range(8):
+        win.drag_to(g + QPoint(80 if i % 2 else -80, 0), now=i * 0.08)
+    release(g)
 
 
-@step(1800)
+@step(1600)
+def shaken_back():
+    check("shaking again puts the settings away", win.side == 0 and not win.flipping)
+
+
+@step(500)
 def egg():
     win.front_pos = QPoint(900, 220)
     win._place()
