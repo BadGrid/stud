@@ -12,3 +12,5 @@ transcripts/
 tests/lectures/
 tests/out/last_*.log
 window_state.json
+path_user_backup.txt
+tests/out/shots/
