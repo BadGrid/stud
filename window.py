@@ -16,10 +16,11 @@ import time
 from ctypes import wintypes
 
 from PySide6.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect,
-                            QRectF, Qt, QTimer, QVariantAnimation, Signal)
+                            QRectF, Qt, QTimer, Signal)
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QLabel, QMenu, QVBoxLayout, QWidget
 
+from fx import FlipScene, Piece, SpillScene, Stage, rounded
 from settings_page import AMBER, SettingsPage
 from settings_store import CONFIG, Settings
 
@@ -29,7 +30,7 @@ STATE = os.path.join(HERE, "window_state.json")  # position of the window, git-i
 ACCENT = {"me": QColor("#FF5C6C"), "all": QColor("#FFC24B"), "other": QColor("#8E96A3")}
 WIDTH = 560
 CORNER = 30          # px: the grab zone for flipping
-FLIP_PULL = 0.8      # drag distance (in window widths) for a full 180 degrees
+FLIP_PULL = 0.6      # drag distance (in window widths) for a full 180 degrees
 
 
 # ---------------------------------------------------------------- Win32 helpers
@@ -46,14 +47,17 @@ class _WCAD(ctypes.Structure):
     _fields_ = [("Attr", ctypes.c_int), ("Data", ctypes.POINTER(_ACCENT)), ("Size", ctypes.c_size_t)]
 
 
-def apply_backdrop(hwnd: int, tint=(14, 16, 22, 150)):
+def apply_backdrop(hwnd: int, tint=(14, 16, 22, 150), blur=True):
     """Windows 11: dark mode, native rounded corners, acrylic blur behind the window.
     The accent-policy acrylic (unlike DWMSBT_TRANSIENTWINDOW) keeps blurring while the window is inactive,
     which is our normal state: the hint window never takes focus."""
     _dwm(hwnd, 20, 1)   # DWMWA_USE_IMMERSIVE_DARK_MODE
     _dwm(hwnd, 33, 2)   # DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
     r, g, b, a = tint
-    acc = _ACCENT(4, 2, (a << 24) | (b << 16) | (g << 8) | r, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND, ABGR tint
+    # while dragging the blur is switched off: acrylic makes a moving window lag badly behind the mouse
+    if not blur:
+        a = max(a, 215)
+    acc = _ACCENT(4 if blur else 2, 2, (a << 24) | (b << 16) | (g << 8) | r, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND, ABGR tint
     data = _WCAD(19, ctypes.pointer(acc), ctypes.sizeof(acc))      # WCA_ACCENT_POLICY
     ctypes.windll.user32.SetWindowCompositionAttribute(wintypes.HWND(hwnd), ctypes.byref(data))
 
@@ -106,8 +110,8 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 # ---------------------------------------------------------------- gestures
 class ShakeDetector:
-    """A deliberate shake: 4+ sharp direction reversals (swings of 45+ px) within 0.9 s. Plain dragging never does."""
-    SWING, COUNT, WINDOW = 45, 4, 0.9
+    """A deliberate shake: 4+ sharp direction reversals (swings of 40+ px) within 1.1 s. Plain dragging never does."""
+    SWING, COUNT, WINDOW = 40, 4, 1.1
 
     def __init__(self):
         self.reset()
@@ -147,56 +151,6 @@ def render(widget) -> QPixmap:
     return pm
 
 
-class Piece(QWidget):
-    """Easter egg: one setting that flew off; drag it back onto its slot."""
-
-    def __init__(self, pm, size, target, on_home):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
-                         | Qt.WindowDoesNotAcceptFocus)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setCursor(Qt.OpenHandCursor)
-        self.pm, self.target, self.on_home = pm, target, on_home
-        self.setFixedSize(size)
-        self._grab = None
-        self.anim = QPropertyAnimation(self, b"pos", self)
-
-    def fly(self, to, ms=750, curve=QEasingCurve.OutBack, done=None):
-        self.anim.stop()
-        self.anim.setDuration(ms)
-        self.anim.setStartValue(self.pos())
-        self.anim.setEndValue(to)
-        self.anim.setEasingCurve(curve)
-        if done:
-            self.anim.finished.connect(done)
-        self.anim.start()
-
-    def paintEvent(self, _):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(AMBER), 1))
-        p.setBrush(QColor(36, 39, 47, 244))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
-        p.drawPixmap(0, 0, self.pm)
-
-    def mousePressEvent(self, e):
-        self.anim.stop()
-        self.raise_()
-        self.setCursor(Qt.ClosedHandCursor)
-        self._grab = e.globalPosition().toPoint() - self.pos()
-
-    def mouseMoveEvent(self, e):
-        if self._grab is not None:
-            self.move(e.globalPosition().toPoint() - self._grab)
-
-    def mouseReleaseEvent(self, e):
-        self._grab = None
-        self.setCursor(Qt.OpenHandCursor)
-        home = self.target()
-        if (home - self.pos()).manhattanLength() <= 60:
-            self.fly(home, 160, QEasingCurve.OutCubic, lambda: self.on_home(self))
-
-
 # ---------------------------------------------------------------- the window
 def pick_font() -> str:
     fams = set(QFontDatabase.families())
@@ -204,6 +158,15 @@ def pick_font() -> str:
         if f in fams:
             return f
     return QApplication.font().family()
+
+
+MENU_STYLE = """
+QMenu { background: #1C1F27; border: 1px solid #434956; border-radius: 10px; padding: 6px;
+    font-family: Bahnschrift; font-size: 11pt; color: #E8EAEF; }
+QMenu::item { padding: 8px 22px 8px 14px; border-radius: 6px; margin: 1px 0; }
+QMenu::item:selected { background: #FFC24B; color: #15171C; }
+QMenu::separator { height: 1px; background: #353A46; margin: 5px 8px; }
+"""
 
 
 class HintWindow(QWidget):
@@ -218,13 +181,15 @@ class HintWindow(QWidget):
         self.accent = ACCENT["other"]
         self.level = 0.0            # input level (RMS), written by the audio thread
         self.side = 0               # 0 = hints, 1 = settings
-        self.angle = 0.0
-        self.flipping = False
+        self.flipping = False       # an overlay animation is playing instead of the window
+        self.scene = None
+        self.stage = Stage()
         self.pieces = []
         self.shake = ShakeDetector()
         self._mode = None           # current mouse gesture: "move" | "corner" | "flip"
+        self._dragging = False
         self._busy = self._pending = None
-        self._pm = (None, None)
+        self._after_flip = None
         self.front_h = 80
         fam = pick_font()
 
@@ -254,11 +219,6 @@ class HintWindow(QWidget):
         self.back.hide()
 
         self.front_pos = self._restore_pos()
-        self.spin = QVariantAnimation(self)
-        self.spin.valueChanged.connect(lambda v: self.set_angle(float(v)))
-        self.spin.finished.connect(self._flip_done)
-        self._after_flip = None
-
         self.hotkey = HotkeyFilter(self.toggle_visible)
         QApplication.instance().installNativeEventFilter(self.hotkey)
         self._register_hotkey()
@@ -298,6 +258,8 @@ class HintWindow(QWidget):
         self.front.setGeometry(0, 0, WIDTH, self.front_h)
         if self.side == 1:
             self.back.setGeometry(0, 0, WIDTH, g.height())
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
         self.setGeometry(g)
         self.update()
 
@@ -363,63 +325,87 @@ class HintWindow(QWidget):
             data, self._pending = self._pending, None
             self._swap(data)
 
-    # ---------- flip ----------
-    def begin_flip(self):
-        self.gather_pieces()
+    # ---------- animations (played on the overlay) ----------
+    def _snapshot(self) -> QPixmap:
+        """What the card looks like on screen right now, blur included."""
+        g = self.geometry()
+        scr = QApplication.screenAt(g.center()) or QApplication.primaryScreen()
+        o = scr.geometry().topLeft()
+        return scr.grabWindow(0, g.x() - o.x(), g.y() - o.y(), g.width(), g.height())
+
+    def _front_image(self) -> QPixmap:
+        """The hint side drawn by hand (it is not on screen while the settings are)."""
+        self.front.resize(WIDTH, self.front_h)
+        self.front.layout().activate()
+        dpr = self.devicePixelRatioF()
+        pm = QPixmap(int(WIDTH * dpr), int(self.front_h * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRect(0, 0, WIDTH, self.front_h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(22, 24, 31, 236))
+        p.drawRoundedRect(r, 9, 9)
+        self._paint_front_base(p, r)
+        p.drawPixmap(0, 0, render(self.front))
+        p.end()
+        return pm
+
+    def _back_image(self):
         self.back.resize(WIDTH, self._height(self.back))
         self.back.layout().activate()
-        self.front.resize(WIDTH, self.front_h)
+        return render(self.back)
+
+    def _step_aside(self):
+        """Out of the way (not hidden: it keeps the mouse grab) while the overlay performs."""
+        QTimer.singleShot(30, lambda: self.flipping and self.move(self.x(), self._offscreen()))
+
+    def _offscreen(self) -> int:
+        return max(s.geometry().bottom() for s in QApplication.screens()) + 3000
+
+    def begin_flip(self):
+        self.gather_pieces()
         self.fx.setOpacity(1.0)
-        self._pm = (render(self.front), render(self.back))
+        front, back = self._rest(0), self._rest(1)
+        shot = self._snapshot()
+        pms = (shot, self._back_image()) if self.side == 0 else (self._front_image(), shot)
+        self.scene = FlipScene(pms[0], pms[1], front, back, self.side)
         self.flipping = True
-        self.angle = 180.0 * self.side
-        self.front.hide()
-        self.back.hide()
-
-    def set_angle(self, a: float):
-        """0 = front, 180 = back. The window itself narrows to its edge and widens again, so the blur
-        behind it always has exactly the card's shape."""
-        if not self.flipping:
-            return
-        self.angle = a
-        g0, g1 = self._rest(0), self._rest(1)
-        t = min(1.0, max(0.0, (a - 60) / 60))
-        t = t * t * (3 - 2 * t)  # height changes while the card is nearly edge-on
-        w = max(6, round(WIDTH * abs(math.cos(math.radians(a)))))
-        self.setGeometry(g0.x() + (WIDTH - w) // 2, round(g0.y() + (g1.y() - g0.y()) * t),
-                         w, round(g0.height() + (g1.height() - g0.height()) * t))
-        self.update()
-
-    def animate_flip(self, side: int, ms=None, then=None):
-        if not self.flipping:
-            self.begin_flip()
-        self._target = side
-        self._after_flip = then
-        dist = abs(180 * side - self.angle)
-        self.spin.stop()
-        self.spin.setDuration(ms or max(120, int(620 * dist / 180)))
-        self.spin.setStartValue(float(self.angle))
-        self.spin.setEndValue(float(180 * side))
-        self.spin.setEasingCurve(QEasingCurve.InOutCubic)
-        self.spin.start()
+        self.stage.play(self.scene, front.united(back), self._flip_done)
+        self._step_aside()
 
     def flip_to(self, side: int, then=None):
-        if not self.flipping and side != self.side:
-            self.animate_flip(side, then=then)
+        if not self.flipping:
+            if side == self.side:
+                return
+            self.begin_flip()
+        elif not isinstance(self.scene, FlipScene):
+            return
+        self._after_flip = then
+        self.scene.flip_to(side)
+        self.stage.ticker.start()
 
     def _flip_done(self):
-        self.flipping = False
-        self.angle = 180.0 * self._target
-        self._show_side(self._target)
+        side = self.scene.side
+        self._finish(side)
         then, self._after_flip = self._after_flip, None
         if then:
-            then()
+            QTimer.singleShot(60, then)
+
+    def _finish(self, side: int):
+        self.flipping = False
+        self.scene = None
+        self._show_side(side)
+        # keep the last frame on screen until the real window has painted under it
+        QTimer.singleShot(60, lambda: self.flipping or self.stage.stop())
 
     def _show_side(self, side: int):
         self.side = side
-        self._place()
         self.front.setVisible(side == 0)
         self.back.setVisible(side == 1)
+        self._place()
+        self.repaint()
         set_noactivate(int(self.winId()), side == 0)
         if side == 1:
             self.activateWindow()
@@ -428,42 +414,29 @@ class HintWindow(QWidget):
     def spill(self):
         if self.side == 1 or self.flipping:
             return
-        self._show_side(1)
+        front, back = self._rest(0), self._rest(1)
+        shot = self._snapshot()
+        self.back.resize(WIDTH, back.height())
         self.back.layout().activate()
-        self._drops = []
-        for i, w in enumerate(self.back.rows + [self.back.sticker]):
-            end = w.pos()
-            w.move(end.x(), -w.height() - 10)
-            anim = QPropertyAnimation(w, b"pos", self)
-            anim.setDuration(620)
-            anim.setStartValue(w.pos())
-            anim.setEndValue(end)
-            anim.setEasingCurve(QEasingCurve.OutBounce)
-            self._drops.append(anim)
-            QTimer.singleShot((len(self.back.rows) - i) * 55, anim.start)  # the bottom one lands first
+        parts = [(render(w), w.geometry()) for w in self.back.blocks]
+        self.scene = SpillScene(shot, front, back, parts, self.back.paint_panel)
+        self.flipping = True
+        self.stage.play(self.scene, front.united(back), lambda: self._finish(1))
+        self._step_aside()
 
     # ---------- easter egg: shake + flip ----------
     def scatter(self):
         if self.side != 1 or self.flipping or self.pieces:
             return
         scr = (self.screen() or QApplication.primaryScreen()).availableGeometry()
-        taken = [self.geometry()]
-        rnd = random.Random()
         for row in self.back.rows:
             pm = render(row)
 
             def home(r=row):
                 return r.mapToGlobal(QPoint(0, 0))
 
-            piece = Piece(pm, row.size(), home, self._piece_home)
+            piece = Piece(pm, row.size(), home(), home, self._piece_home, scr, QColor(AMBER))
             piece.row = row
-            piece.move(home())
-            for _ in range(80):  # try not to cover the card or each other
-                spot = QRect(QPoint(rnd.randint(scr.left(), max(scr.left(), scr.right() - row.width())),
-                                    rnd.randint(scr.top(), max(scr.top(), scr.bottom() - row.height()))), row.size())
-                if not any(spot.intersects(t) for t in taken):
-                    break
-            taken.append(spot)
             hide = QGraphicsOpacityEffect(row)
             hide.setOpacity(0.0)
             row.setGraphicsEffect(hide)
@@ -471,8 +444,6 @@ class HintWindow(QWidget):
             self.back.ghosts.append(row.geometry())
             self.pieces.append(piece)
             piece.show()
-            apply_backdrop(int(piece.winId()), (14, 16, 22, 120))
-            piece.fly(spot.topLeft())
         self.back.sticker.set_note("детали разлетелись — соберите мышкой по местам")
         self.back.update()
 
@@ -485,7 +456,8 @@ class HintWindow(QWidget):
         row.setEnabled(True)
         if row.geometry() in self.back.ghosts:
             self.back.ghosts.remove(row.geometry())
-        piece.close()
+        piece.ticker.stop()
+        piece.hide()
         piece.deleteLater()
         self.back.update()
         if not self.pieces:
@@ -501,6 +473,8 @@ class HintWindow(QWidget):
             apply_backdrop(int(self.winId()), (14, 16, 22, int(value)))
         elif key == "hotkey":
             self._register_hotkey()
+        elif key == "gesture":
+            self.update()
 
     def _register_hotkey(self):
         text = self.settings.get("hotkey")
@@ -510,6 +484,9 @@ class HintWindow(QWidget):
     def toggle_visible(self):
         if self.isVisible():
             self.gather_pieces()
+            if self.flipping:
+                self._finish(self.side)
+            self.stage.stop()
             self.hide()
         else:
             self.show()
@@ -539,27 +516,17 @@ class HintWindow(QWidget):
         p.setClipping(False)
 
     def paintEvent(self, e):
+        if self.side != 0:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
         r = self.rect().adjusted(0, 0, -1, -1)
-        if self.flipping:
-            front = self.angle < 90
-            if front:
-                self._paint_front_base(p, r)
-            p.drawPixmap(self.rect(), self._pm[0 if front else 1])
-            p.setPen(Qt.NoPen)  # light falls off as the card turns edge-on
-            p.setBrush(QColor(0, 0, 0, int(170 * math.sin(math.radians(self.angle)) ** 2)))
-            p.drawRoundedRect(r, 8, 8)
-        elif self.side == 0:
-            self._paint_front_base(p, r)
-            # dog-ear: "pull here"
+        self._paint_front_base(p, r)
+        if self.settings.get("gesture") != "shake":  # dog-ear: "pull here"
             x, y = r.right(), r.bottom()
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 46))
-            p.drawPolygon(QPolygonF([QPointF(x - 16, y), QPointF(x, y - 16), QPointF(x - 14, y - 14)]))
-        else:
-            return
+            p.drawPolygon(QPolygonF([QPointF(x - 18, y), QPointF(x, y - 18), QPointF(x - 16, y - 16)]))
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor(255, 255, 255, 34), 1))
         p.drawRoundedRect(r, 8, 8)
@@ -583,36 +550,56 @@ class HintWindow(QWidget):
     def mouseMoveEvent(self, e):
         if self._mode is None or not e.buttons() & Qt.LeftButton:
             return
-        g = e.globalPosition().toPoint()
-        self.drag_to(g)
+        self.drag_to(e.globalPosition().toPoint())
+
+    def _blur(self, on: bool):
+        apply_backdrop(int(self.winId()), (14, 16, 22, int(self.settings.get("opacity"))), blur=on)
 
     def drag_to(self, g: QPoint, now: float = None):
         if self._mode == "move":
+            if not self._dragging:
+                if (g - self._press).manhattanLength() < 4:
+                    return
+                self._dragging = True
+                if self.side == 0:
+                    self._blur(False)
             old = self.pos()
             self.move(g - self._offset)
             self.front_pos += self.pos() - old
-            if self.shake.feed(g.x(), g.y(), now) and self.side == 0 \
-                    and self.settings.get("gesture") in ("shake", "both"):
-                self._mode = None
+            if self.shake.feed(g.x(), g.y(), now) and self.settings.get("gesture") in ("shake", "both"):
+                self._end_drag()
                 self._save_pos()
-                self.spill()
+                if self.side == 0:
+                    self.spill()
+                else:
+                    self.flip_to(0)  # shake again to put the settings away
             return
         if self._mode == "corner":
             if (g - self._press).manhattanLength() < 5:
                 return
             self._mode = "flip"
             self.begin_flip()
-        if self._mode == "flip":
-            p = min(1.0, abs(g.x() - self._press.x()) / (FLIP_PULL * WIDTH))
-            self.set_angle(180 * p if self.side == 0 else 180 * (1 - p))
+        if self._mode == "flip" and self.flipping:
+            start = 180 * self.side
+            turn = (g.x() - self._press.x()) / (FLIP_PULL * WIDTH) * 180
+            self.scene.drag(start + max(-180, min(180, turn)))
+            self.stage.ticker.start()
             if self.shake.feed(g.x(), g.y(), now):  # flipping and shaking at once
                 self._mode = None
-                self.animate_flip(1, then=self.scatter)
+                self.flip_to(1, then=self.scatter)
+
+    def _end_drag(self):
+        if self._dragging and self.side == 0:
+            self._blur(True)
+        self._dragging = False
+        self._mode = None
 
     def mouseReleaseEvent(self, e):
-        mode, self._mode = self._mode, None
-        if mode == "flip":
-            self.animate_flip(1 if self.angle > 90 else 0)
+        mode = self._mode
+        self._end_drag()
+        if mode == "flip" and self.flipping:
+            self.scene.release()
+            self.stage.ticker.start()
         elif mode == "move":
             self._save_pos()
 
@@ -622,10 +609,16 @@ class HintWindow(QWidget):
 
     def contextMenuEvent(self, e):
         m = QMenu(self)
-        m.addAction("Настройки" if self.side == 0 else "Вернуться к подсказкам", lambda: self.flip_to(1 - self.side))
-        m.addAction("Спрятать", self.toggle_visible)
+        m.setWindowFlags(m.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        m.setAttribute(Qt.WA_TranslucentBackground)
+        m.setStyleSheet(MENU_STYLE)
+        other = 1 - self.side
+        # the flip starts after the menu is gone, so it is not in the snapshot
+        m.addAction("Настройки" if self.side == 0 else "К подсказкам",
+                    lambda: QTimer.singleShot(150, lambda: self.flip_to(other)))
+        m.addAction("Спрятать\t" + self.settings.get("hotkey"), self.toggle_visible)
         m.addSeparator()
-        m.addAction("Закрыть", QApplication.quit)
+        m.addAction("Выключить суфлёра", QApplication.quit)
         m.exec(e.globalPos())
 
     # ---------- position ----------
