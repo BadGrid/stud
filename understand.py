@@ -130,9 +130,8 @@ def same_question(a: str, b: str) -> bool:
 
 class Understander:
     def __init__(self, me_names, hold=1.5, ctx_chars=5000, recent_sec=25.0, max_recent=4, on_question=None):
-        self.me = me_names[0]
-        self.me_re = me_regex(me_names)
-        self.aliases = ", ".join(me_names[1:]) or "-"
+        self.set_me(me_names)
+        self.subject = ""        # optional, helps the answer draft
         self.hold, self.ctx_chars, self.recent_sec, self.max_recent = hold, ctx_chars, recent_sec, max_recent
         self.on_question = on_question
         self.lines = []          # (t0, t1, text) — the whole transcript of the pair
@@ -140,6 +139,11 @@ class Understander:
         self.emitted = []        # (t, question)
         self.llm_times = []
         self.trace = []
+
+    def set_me(self, me_names):
+        self.me = me_names[0]
+        self.me_re = me_regex(me_names)
+        self.aliases = ", ".join(me_names[1:]) or "-"
 
     def _context(self, n_recent):
         older = self.lines[:-n_recent] if n_recent else self.lines
@@ -180,7 +184,8 @@ class Understander:
 
     def draft_answer(self, question):
         prompt = f"ТЕМА ПАРЫ (последние реплики):\n{self._context(0)[-1500:]}\n\nВОПРОС: {question}"
-        return self._call(ANSWER_SYSTEM.format(me=self.me), prompt, ANSWER_SCHEMA, max_tokens=100)["answer"].strip()
+        system = ANSWER_SYSTEM.format(me=self.me) + (f"\nПредмет пары: {self.subject}." if self.subject else "")
+        return self._call(system, prompt, ANSWER_SCHEMA, max_tokens=100)["answer"].strip()
 
     def answered_in_same_line(self, question, line):
         prompt = f"ВОПРОС: {question}\nРЕПЛИКА: {line}"
