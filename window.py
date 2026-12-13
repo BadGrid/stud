@@ -171,6 +171,7 @@ QMenu::separator { height: 1px; background: #353A46; margin: 5px 8px; }
 
 class HintWindow(QWidget):
     question = Signal(dict)  # emit from any thread
+    mode_status = Signal(str, bool)  # text, busy — from the model switching thread
 
     def __init__(self, settings: Settings = None):
         super().__init__()
@@ -228,6 +229,7 @@ class HintWindow(QWidget):
         self.meter.start(33)
 
         self.question.connect(self.show_hint)
+        self.mode_status.connect(self.back.set_mode_status)
         self.set_idle("Слушаю…")
 
     @staticmethod

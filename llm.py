@@ -21,11 +21,26 @@ def server_up() -> bool:
         return False
 
 
+def served_model():
+    """File name of the model the running server holds, or None if nobody answers."""
+    if not server_up():
+        return None
+    with urllib.request.urlopen(BASE + "/props", timeout=5) as r:
+        return os.path.basename(json.load(r).get("model_path", ""))
+
+
 def ensure_server(model_path: str, ctx: int = 8192, wait: float = 180.0):
-    """Start llama-server on a fixed local port unless one is already answering there."""
+    """Have llama-server with exactly this model on our port: start it, or swap the one we started."""
     global _proc
-    if server_up():
+    want = os.path.basename(model_path)
+    cur = served_model()
+    if cur == want:
         return
+    if _proc:
+        stop_server()
+        cur = served_model()
+    if cur is not None:  # somebody else's server: never kill what we did not start
+        raise RuntimeError(f"на порту {PORT} уже работает llama-server с моделью {cur}, а нужна {want}")
     log = open(os.path.join(HERE, "llama", "server.log"), "wb")
     _proc = subprocess.Popen(
         [SERVER_EXE, "-m", model_path, "--host", "127.0.0.1", "--port", str(PORT),

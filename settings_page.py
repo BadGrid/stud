@@ -17,6 +17,12 @@ AMBER = QColor("#FFC24B")
 INK = QColor("#E8EAEF")
 LABEL = QColor("#99A0AD")
 
+MODE_NOTES = {
+    "fast": "Чуть раньше (~2,3 с), но чаще ошибается.",
+    "balance": "Обычный: ~2,6 с, находит больше всего.",
+    "smart": "Меньше ложных, но ~3,8 с и почти вся видеопамять.",
+}
+
 STYLE = """
 QLineEdit { background: transparent; border: none; padding: 0 10px; color: #F1F2F5;
     selection-background-color: #FFC24B; selection-color: #15171c; }
@@ -325,8 +331,9 @@ class Row(QWidget):
         h.addWidget(lab)
         h.addWidget(control, 1)
         v.addLayout(h)
+        self.hint = None
         if hint:
-            t = QLabel(hint)
+            t = self.hint = QLabel(hint)
             t.setFont(font(8, family="Segoe UI"))
             t.setStyleSheet("color: rgba(255,255,255,100);")
             t.setContentsMargins(116, 0, 0, 0)
@@ -468,8 +475,8 @@ class SettingsPage(QWidget):
         al.addWidget(self.level)
         row("ИСТОЧНИК", audio)
         mode = Switch((("fast", "быстро"), ("balance", "баланс"), ("smart", "умно")), settings.get("mode"))
-        mode.picked.connect(lambda v: settings.set("mode", v))
-        row("РЕЖИМ", mode, "Пока меняет только точность распознавания.")
+        mode.picked.connect(self._pick_mode)
+        self.mode_row = row("РЕЖИМ", mode, MODE_NOTES.get(settings.get("mode"), ""))
 
         add(Heading("КОРПУС"))
         self.opacity = Fader()
@@ -484,13 +491,23 @@ class SettingsPage(QWidget):
         gesture.picked.connect(lambda v: settings.set("gesture", v))
         row("ОТКРЫВАТЬ", gesture)
 
-        restart = QLabel("⟳ После перезапуска (в config.json): модель, язык, LLM.")
+        restart = QLabel("⟳ После перезапуска (в config.json): язык и состав режимов.")
         restart.setFont(font(8, family="Segoe UI"))
         restart.setStyleSheet("color: rgba(255,194,75,160);")
         restart.setAlignment(Qt.AlignCenter)
         restart.setFixedHeight(24)
         add(restart)
         self.sticker = add(Sticker())
+
+    def _pick_mode(self, mode):
+        self.mode_row.hint.setText(MODE_NOTES[mode])
+        self.settings.set("mode", mode)
+
+    def set_mode_status(self, text: str, busy: bool):
+        note = MODE_NOTES.get(self.settings.get("mode"), "")
+        ok = not busy and text.startswith("Режим")
+        self.mode_row.hint.setText(note if ok else text)
+        self.mode_row.hint.setStyleSheet(f"color: {AMBER.name()};" if not ok else "color: rgba(255,255,255,100);")
 
     def _line(self, text, key, as_list=False, placeholder=""):
         e = Field(text)

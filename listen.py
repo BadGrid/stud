@@ -20,7 +20,9 @@ import soxr
 import llm
 from stream import SR, Streamer, load_model
 from understand import Understander
+from modes import load_modes
 from settings_store import Settings
+from switcher import Switcher
 from window import HintWindow
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QTimer
@@ -136,11 +138,9 @@ class Console:
 def main():
     cfg = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=cfg["model"])
     ap.add_argument("--lang", default=cfg["language"], help="language code or 'auto'")
-    ap.add_argument("--beam", type=int, default=cfg["beam_size"])
     args = ap.parse_args()
-    beams = {"fast": 1, "balance": args.beam, "smart": args.beam + 3}
+    modes = load_modes(cfg)
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -158,11 +158,14 @@ def main():
     win.back.set_devices([d["name"] for d in p.get_loopback_device_info_generator()], settings.get("audio_device"))
     print(f"Устройство: {src.name} | {src.rate} Hz, {src.ch} ch", flush=True)
     t0 = time.time()
-    print(f"Загрузка модели {args.model} (cuda, float16)...", flush=True)
-    model = load_model(args.model)
+    mode = settings.get("mode")
+    spec = modes[mode]
+    print(f"Режим {mode}: загрузка {spec['asr']} (cuda, float16)...", flush=True)
+    model = load_model(spec["asr"])
     print(f"Готово за {time.time() - t0:.1f} с. Слушаю. Ctrl+C — стоп.\n", flush=True)
 
-    st = Streamer(model, lang=args.lang, terms=settings.get("terms"), beam=beams[settings.get("mode")])
+    st = Streamer(model, lang=args.lang, terms=settings.get("terms"), beam=spec["beam"])
+    del model  # the streamer must hold the only reference, or a mode switch cannot free its memory
     con = Console()
     lines_q: "queue.Queue" = queue.Queue()
     os.makedirs(os.path.join(HERE, "transcripts"), exist_ok=True)
@@ -179,8 +182,8 @@ def main():
                 f"{ev['question']} | ОТВЕТ: {ev['answer']}")
 
     und = None
-    llm_path = os.path.join(HERE, cfg.get("llm_model", ""))
-    if cfg.get("llm_model") and os.path.exists(llm_path):
+    llm_path = os.path.join(HERE, spec["llm"])
+    if spec["llm"] and os.path.exists(llm_path):
         print("Запуск LLM (llama-server)...", flush=True)
         t1 = time.time()
         llm.ensure_server(llm_path)
@@ -197,19 +200,22 @@ def main():
                 t0, t1, text = lines_q.get(timeout=0.2)
             except queue.Empty:
                 if und:
-                    und.tick(time.time() - start)
+                    with switcher.llm_lock:
+                        und.tick(time.time() - start)
                 continue
             logline(f"[{fmt(t0)}] {text}")
             if und:
-                und.add_line(t0, t1, text)
+                with switcher.llm_lock:  # waits out a model swap; lines queue up meanwhile
+                    und.add_line(t0, t1, text)
 
+    switcher = Switcher(modes, mode, st, load_model, und, win.mode_status.emit)
     con.on_utterance = lambda t0, t1, text: lines_q.put((t0, t1, text))
     def apply(key, value):  # settings window -> running pipeline, no restart
         nonlocal src
         if key == "terms":
             st.terms = list(value)
         elif key == "mode":
-            st.beam = beams[value]
+            switcher.switch(value)
         elif key == "me" and und:
             und.set_me(value)
         elif key == "subject" and und:
@@ -251,9 +257,13 @@ def main():
             if not got and lag > 0.3:  # loopback delivers nothing during digital silence
                 st.feed(np.zeros(int(lag * SR), np.float32))
                 fed += int(lag * SR)
-            events = st.step()
-            if events:
-                con.on_events(events, time.time() - start)
+            if switcher.asr_lock.acquire(blocking=False):  # busy only while the ASR model is being swapped
+                try:
+                    events = st.step()
+                finally:
+                    switcher.asr_lock.release()
+                if events:
+                    con.on_events(events, time.time() - start)
 
     audio = threading.Thread(target=audio_loop, daemon=True)
     audio.start()
@@ -265,6 +275,7 @@ def main():
         app.exec()
     finally:
         stop.set()
+        switcher.stop.set()
         audio.join(timeout=3)
         con.close()
         con.flush_utterance()
